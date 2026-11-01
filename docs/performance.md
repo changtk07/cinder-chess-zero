@@ -44,7 +44,7 @@ Measured on 2026-10-25 on the 4090, with the network then of 8 blocks of width 3
 | 1,024 | – | 8,077 | 13,276 | **16,224** |
 | 4,096 | – | 9,114 | 13,429 | 13,782 |
 
-Largest difference from the CPU, for the same weights, in policy or value (the GPU tests in `model.rs`): f32 6e-5, f16 5e-4, bf16 3e-3.
+Largest difference from the CPU, for the same weights, in policy or value (the GPU tests in `model.rs`, whose tolerances are about 10× these): f32 6e-5, f16 5e-4, bf16 3e-3.
 
 ### Self-play
 
