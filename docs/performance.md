@@ -15,6 +15,8 @@ Self-play evaluates about 43,000 positions a second on the 4090 with the default
 ## What makes it fast
 
 - **Batches across games.** The GPU costs at least about 7.7 ms per call, the same for 1 position as for 16, because of kernel launches, synchronization and WSL. A single search sends one position per call, so `self-play` keeps 256 games going and evaluates one position from each in a single call.
+- **Batches that stay full.** Games still going when a generation has finished its share wait while the network trains, and the next generation's network finishes them. Otherwise the batch would shrink as the last games finish, and burn recompiles its kernels for every new batch size.
+- **Batches within one search.** `uci` gathers up to 64 positions from its own tree. Batches are kept to an eighth of the root's visits, so a small tree isn't spread over moves a search one at a time would skip.
 - **Pausable search.** `Search::next_leaf` runs simulations until one reaches a position the network must evaluate, and leaves the state there. `Search::apply` takes the network's output, backs the value up and returns the state to the root. Finished games are scored without the network.
 - **Legal moves only.** Each position's legal-move indices are uploaded, padded to the batch's largest move count. The policy head picks out just those logits on the GPU, and priors and values come back in one small transfer, instead of all 4,672 moves per position.
 - **64 tokens.** Castling rights, en passant file and the halfmove clock are added into every square's token rather than given a token of their own, since attention over 64 tokens runs far faster than over 65.

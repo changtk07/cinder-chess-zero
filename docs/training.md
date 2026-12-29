@@ -349,6 +349,8 @@ Run on 2026-12-29 on the laptop, looking for something better in endgames than a
 
 **Why won games stall:** a search scored moves it hadn't tried as draws, 0, while the moves it had tried scored about 0.95. At 50 simulations a move needed about 9% of the priors to be tried even once, so the search kept to the network's favourites, mostly king moves, and training on those searches made them favourites again. One side with a queen and two rooks against a bare king walked its king for 100 plies. In generations 290–297 the side ahead won 87% of these endgames from positions with the 50-move counter under 10, and 34% from 90 or more.
 
+Earlier networks showed the same. Generation 130, with a queen, a rook and four pawns against two pawns, at 400 simulations a move against Stockfish's defence, had a mate in two or three on the board for 15 moves running without playing one, and gave a queen away twice. It mated a lone king with a queen or a rook in about twice the moves needed. Generation 220, against a 1300-rated bot, pushed pawns and walked its king about in won endgames with rooks or a queen on the board.
+
 Four changes to the search, all needing no training (`SearchOptions` in `src/engine/mcts.rs`):
 
 - **Repetitions:** a position's second occurrence scores as a draw.
