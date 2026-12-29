@@ -342,3 +342,57 @@ Both were measured with the batched UCI search in two tests:
 - **Draws are lack of progress.** The unchanged search's 25 draws were 14 by repetition, 6 by the 50-move rule, 3 stalemates and 2 by insufficient material. Of the 13 positions the network scored under a pawn up, it drew 10.
 - **More search barely helps.** The search that evaluates one position at a time blundered 19.2% of the time at 50 nodes and 17.2% at 800. The batched search blundered 18.8% at 50 and 19.0% at 800. A deeper search still trusts the same values.
 - **The fix has to change what training sees.** Next is ten generations from checkpoint 300 with both changes in self-play, against `runs/long` itself. After that, a moves-left head, or the search's value mixed into the value target. Tablebases stay out of training, so the run still learns from the rules alone.
+
+### Finishing won games, on generation 300
+
+Run on 2026-12-29 on the laptop, looking for something better in endgames than a moves-left head. In generation 299's self-play, 1,434 games reached a won endgame (10 or fewer pieces left and the side to move 9 or more points up), and 223 of those were drawn. In 174 of the draws the side was still 9 or more points up at the last recorded position.
+
+**Why won games stall:** a search scored moves it hadn't tried as draws, 0, while the moves it had tried scored about 0.95. At 50 simulations a move needed about 9% of the priors to be tried even once, so the search kept to the network's favourites, mostly king moves, and training on those searches made them favourites again. One side with a queen and two rooks against a bare king walked its king for 100 plies. In generations 290–297 the side ahead won 87% of these endgames from positions with the 50-move counter under 10, and 34% from 90 or more.
+
+Four changes to the search, all needing no training (`SearchOptions` in `src/engine/mcts.rs`):
+
+- **Repetitions:** a position's second occurrence scores as a draw.
+- **Mate solver**, as above.
+- **Untried moves** score as the parent's value, first-play urgency without a reduction.
+- **Boredom:** a winning side spreads up to half of its moves' priors evenly over all of them, growing over the 20 plies after a capture or pawn move.
+
+The moves-left head was trained on generations 282–289 with the rest of the network frozen, and used as Leela does, at its default strength. Each search played won endgames from generations 295–299 against the unchanged search, with generation 300 on both sides, and whole games from both sides of the 160 openings in `scripts/openings.epd`:
+
+| search | won, 50 simulations (256) | won, 200 simulations (128) | median win at 200 | whole games, 50 simulations (320) |
+|---|---|---|---|---|
+| unchanged | 80.5% | 89.1% | 59 plies | |
+| repetitions | 88.3% | | | |
+| repetitions + moves-left head | 88.7% | | | |
+| repetitions, mate solver, untried moves | 90.2% | 97.7% | 37 plies | 0.725, +168 Elo |
+| the same + moves-left head | 89.8% | 99.2% | 31 plies | |
+| **the same + boredom** | **94.9%** | **98.4%** | **21 plies** | **0.753, +194 Elo** |
+
+- **The four together win most.** At 50 simulations they gained 39 endgames and lost 2 against the unchanged search. Boredom's own share is +4.7 ± 1.5 points in endgames and +2.8 ± 1.2 in whole games; the other three bring most of the gain.
+- **A moves-left head adds nothing measurable** to the wins at 50 simulations, where boredom beats it by 5.1 ± 1.6 points. At 200 the two win about as often, and boredom about 19 plies sooner. At five times Leela's strength, on the endgames of the last point below, the head alone halved the median win but won 3.5 points less than the unchanged search, by running into repetitions.
+- **What else didn't work**, on another 256 endgames, from generations 290–294: a head predicting the result and when it comes, 3.5 points worse than the unchanged search; and showing the network a higher 50-move counter, 7.4 points worse at 40 and no better at 70.
+- **Elo between the same network's searches** says little about other opponents, and none of this was measured against Stockfish.
+
+The version in the code searches kept trees and batches too, which the experiment didn't. With the four options off it chose the same moves as before in 22,166 searches. With them on:
+
+| search | unchanged | with the four changes |
+|---|---|---|
+| a position at a time, 50 simulations, 256 won endgames | 80.5% | 93.4% |
+| batched as over UCI, 200 nodes, 128 won endgames | 84.4%, median win 42 plies | 96.1%, median win 11 plies |
+
+In self-play as a run plays it, with noise, kept trees and a quarter of moves searched in full, generation 300 played 256 games each way, without any training:
+
+| self-play | unchanged | with the four changes |
+|---|---|---|
+| won endgames won | 83.9% of 174 | 94.1% of 152 |
+| median plies from there to the win | 93 | 44 |
+| games drawn | 24% | 15% |
+| plies a game | 188 | 144 |
+| mean result once 5 or more points up with more than 10 pieces left | +0.44 ± 0.05 | +0.36 ± 0.06 |
+| policy targets' entropy, more than 20 pieces left | 1.59 | 1.71 |
+| policy targets' entropy, won endgames | 1.01 | 1.85 |
+
+- **The games finish**, and are about a quarter shorter, so a generation takes fewer simulations.
+- **The policy targets are much less sharp** in won endgames. That's partly the point, since the old targets were sure of moves that led nowhere, but most of it comes before boredom is at full strength, and it could teach the network a vaguer policy. Only training can tell.
+- **Material with many pieces left converts no better.** The changes finish won endgames; they don't fix the blind spot above by themselves.
+
+Next is the trial: ten generations from checkpoint 300 with the four changes against ten without. If the policy gets vaguer, lower `boredom` or raise `fpu_reduction` first.

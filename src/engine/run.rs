@@ -22,7 +22,7 @@
 //! are kept, and it plays only the rest when the run continues.
 
 use crate::engine::{
-    mcts::MctsConfig,
+    mcts::{MctsConfig, SearchOptions},
     model::TransformerModel,
     model::TransformerModelConfig,
     samples::{read_samples, RecordedGame, Sample, SampleWriter},
@@ -64,6 +64,9 @@ pub(crate) struct RunConfig {
     pub(crate) full_search_share: f64,
     #[config(default = 50)]
     pub(crate) fast_sims: usize,
+    /// How every search of the run's networks works, in self-play, matches and UCI
+    #[config(default = "SearchOptions::new()")]
+    pub(crate) search: SearchOptions,
     /// Games still going after this many plies are stopped and count as draws
     #[config(default = 512)]
     pub(crate) max_plies: usize,
@@ -100,6 +103,15 @@ pub(crate) struct RunConfig {
     /// An rclone path, such as `gdrive:cinder-runs`, to keep a copy of the run under, in a folder
     /// named like its directory, so it can continue on another machine (see `src/sync.rs`)
     pub(crate) sync_to: Option<String>,
+}
+
+impl RunConfig {
+    /// The run's searches, with `n_sims` simulations a move.
+    pub(crate) fn mcts(&self, n_sims: usize) -> MctsConfig {
+        MctsConfig::new()
+            .with_n_sims(n_sims)
+            .with_options(self.search.clone())
+    }
 }
 
 pub(crate) struct Run {
@@ -279,7 +291,7 @@ pub(crate) fn train<P: Backend, T: AutodiffBackend>(
     let n_played = count_games(&run.samples_path(first))?;
     let seed = derive_seed(config.seed, &[SELF_PLAY, first as u64, n_played as u64]);
     let mut games = SelfPlay::new(
-        &MctsConfig::new().with_n_sims(config.n_sims),
+        &config.mcts(config.n_sims),
         &SelfPlayConfig::new()
             .with_n_parallel(n_parallel)
             .with_n_games(usize::MAX)
@@ -518,7 +530,7 @@ pub(crate) fn play_generations<P: Backend>(
         ));
     Ok(play_match(
         [&networks[0], &networks[1]],
-        &MctsConfig::new().with_n_sims(n_sims),
+        &run.config.mcts(n_sims),
         &config,
         device,
     ))
@@ -840,6 +852,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         // As if written before these settings existed
         saved.as_object_mut().unwrap().remove("eval_sims");
+        saved["search"] = serde_json::json!({ "fpu_reduction": null, "boredom": 0.0 });
         saved["model"]
             .as_object_mut()
             .unwrap()
@@ -853,6 +866,17 @@ mod tests {
         );
         assert_eq!(config.eval_games, 5);
         assert_eq!(config.model.n_blocks, 1);
+        assert_eq!(config.search.fpu_reduction, None);
+        assert_eq!(config.search.boredom, 0.0);
+        assert!(config.search.solve_mates && config.search.twofold_draws);
+
+        // As runs created before the search had options, which take them all on
+        saved.as_object_mut().unwrap().remove("search");
+        fs::write(&path, saved.to_string()).unwrap();
+        let search = Run::open(&dir).unwrap().config.search;
+        assert_eq!(search.fpu_reduction, Some(0.0));
+        assert_eq!(search.boredom, 0.5);
+        assert!(search.solve_mates && search.twofold_draws);
         fs::remove_dir_all(&dir).unwrap();
     }
 

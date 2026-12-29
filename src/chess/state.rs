@@ -552,7 +552,7 @@ impl State {
 
     /// Counts earlier occurrences of the current position. Only positions since the last
     /// irreversible move can match, and only every other ply has the same side to move.
-    fn repetitions(&self) -> usize {
+    pub(crate) fn repetitions(&self) -> usize {
         self.history
             .iter()
             .rev()

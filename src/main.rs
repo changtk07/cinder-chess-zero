@@ -369,8 +369,14 @@ fn play_uci<B: Backend>(mut args: Vec<String>, device: &B::Device) {
             }
         }
     });
-    uci::run(&model, n_sims, device, receiver, std::io::stdout().lock())
-        .unwrap_or_else(|error| fail(&error));
+    uci::run(
+        &model,
+        run.config.mcts(n_sims),
+        device,
+        receiver,
+        std::io::stdout().lock(),
+    )
+    .unwrap_or_else(|error| fail(&error));
 }
 
 fn fail(error: &std::io::Error) -> ! {

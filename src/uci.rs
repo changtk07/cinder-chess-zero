@@ -15,8 +15,8 @@
 //! opponent thinks, and doesn't answer until `ponderhit`, which says the reply came and starts its
 //! clock, or `stop`. A ponder search that reaches its node limit waits for either.
 //!
-//! The search stops at the node count or time its `go` asks for, or on `stop`, and plays the most
-//! visited move, without noise or sampling, naming the reply it expects for GUIs that ponder.
+//! The search stops at the node count or time its `go` asks for, once it has proven the result, or
+//! on `stop`, and plays a proven win or else the most visited move, without noise or sampling, naming the reply it expects for GUIs that ponder.
 //! Without any limit it runs the default simulations given at startup.
 
 use crate::{
@@ -47,15 +47,16 @@ const INFO_INTERVAL: Duration = Duration::from_secs(1);
 const BATCH_SHARE: usize = 8;
 const MAX_BATCH: usize = 64;
 
-/// Answers UCI commands from `input` on `output` until `quit` or the end of the input.
+/// Answers UCI commands from `input` on `output` until `quit` or the end of the input. A `go`
+/// without limits runs `config`'s simulations.
 pub(crate) fn run<B: Backend>(
     model: &TransformerModel<B>,
-    default_sims: usize,
+    config: MctsConfig,
     device: &B::Device,
     input: Receiver<String>,
     output: impl Write,
 ) -> io::Result<()> {
-    let mut engine = Engine::new(model, default_sims, device, input, output);
+    let mut engine = Engine::new(model, config, device, input, output);
     while let Ok(line) = engine.input.recv() {
         if !engine.handle(&line)? {
             break;
@@ -99,7 +100,7 @@ struct Control {
 impl<'a, B: Backend, W: Write> Engine<'a, B, W> {
     fn new(
         model: &'a TransformerModel<B>,
-        default_sims: usize,
+        config: MctsConfig,
         device: &'a B::Device,
         input: Receiver<String>,
         output: W,
@@ -107,9 +108,9 @@ impl<'a, B: Backend, W: Write> Engine<'a, B, W> {
         Self {
             model,
             device,
-            default_sims,
+            default_sims: config.n_sims,
             state: State::from_fen(START_FEN),
-            search: Search::new(MctsConfig::new().with_n_sims(default_sims)),
+            search: Search::new(config),
             tree_root: None,
             input,
             output,
@@ -207,13 +208,13 @@ impl<'a, B: Backend, W: Write> Engine<'a, B, W> {
                 && limits
                     .time
                     .is_some_and(|time| control.clock_start.elapsed() >= time);
-            let full = self.search.root_visits() >= n_sims;
+            let full = self.search.root_visits() >= n_sims || self.search.is_solved();
             let can_stop = self.search.root_visits() >= 2;
             if can_stop && (control.stop || out_of_time) || full && !control.pondering {
                 break;
             }
             if full {
-                // A ponder search that has all its visits waits for the GUI to say how it ends
+                // A ponder search that's done waits for the GUI to say how it ends
                 match self.input.recv() {
                     Ok(line) => self.during_search(&line, &mut control)?,
                     Err(_) => control.quit = true,
@@ -411,7 +412,15 @@ mod tests {
         }
         drop(sender);
         let mut output = vec![];
-        run(&tiny_model(), 8, &Default::default(), receiver, &mut output).unwrap();
+        let config = MctsConfig::new().with_n_sims(8);
+        run(
+            &tiny_model(),
+            config,
+            &Default::default(),
+            receiver,
+            &mut output,
+        )
+        .unwrap();
         String::from_utf8(output)
             .unwrap()
             .lines()
@@ -477,7 +486,7 @@ mod tests {
         let engine = thread::spawn(move || {
             run(
                 &tiny_model(),
-                8,
+                MctsConfig::new().with_n_sims(8),
                 &Default::default(),
                 receiver,
                 engine_output,
@@ -520,7 +529,8 @@ mod tests {
         let model = tiny_model();
         let device = Default::default();
         let (_sender, receiver) = mpsc::channel();
-        let mut engine = Engine::new(&model, 8, &device, receiver, vec![]);
+        let config = MctsConfig::new().with_n_sims(8);
+        let mut engine = Engine::new(&model, config, &device, receiver, vec![]);
         engine.handle("position startpos").unwrap();
         engine.handle("go nodes 200").unwrap();
         let line = engine.search.principal_variation();
@@ -535,7 +545,7 @@ mod tests {
 
         // A position the tree doesn't reach starts afresh
         engine
-            .handle("position fen 6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1")
+            .handle("position fen 6k1/5ppp/8/8/8/8/5PPP/6K1 w - - 0 1")
             .unwrap();
         engine.handle("go nodes 200").unwrap();
         assert_eq!(engine.search.n_sims_done(), 200);
@@ -610,6 +620,17 @@ mod tests {
             "go nodes 400",
         ]);
         assert_eq!(best_move(&lines), "a1a8");
+    }
+
+    #[test]
+    fn a_proven_mate_ends_a_timed_search() {
+        let start = Instant::now();
+        let lines = session(&[
+            "position fen 6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1",
+            "go movetime 60000",
+        ]);
+        assert_eq!(best_move_words(&lines), ["a1a8"]);
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
 
     #[test]
