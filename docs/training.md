@@ -395,4 +395,4 @@ In self-play as a run plays it, with noise, kept trees and a quarter of moves se
 - **The policy targets are much less sharp** in won endgames. That's partly the point, since the old targets were sure of moves that led nowhere, but most of it comes before boredom is at full strength, and it could teach the network a vaguer policy. Only training can tell.
 - **Material with many pieces left converts no better.** The changes finish won endgames; they don't fix the blind spot above by themselves.
 
-Next is the trial: ten generations from checkpoint 300 with the four changes against ten without. If the policy gets vaguer, lower `boredom` or raise `fpu_reduction` first.
+Next is the trial, `scripts/search-trial.sh`: ten generations from checkpoint 300 with the four changes against ten without, then matches between the two networks with each search. If the policy gets vaguer, lower `boredom` or raise `fpu_reduction` first.
