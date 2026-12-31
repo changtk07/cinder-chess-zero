@@ -44,7 +44,7 @@ It keeps going until you stop it, or for `--generations` generations. Stop it at
 
 **Measuring progress**
 
-`match` plays two of a run's kept networks against each other: `--games` games (128) at `--sims` simulations a move (50). Setting `eval_games` makes each new network also play the one it was trained from, with the result in `history.csv`; it's off by default, since early networks draw nearly all those games.
+`match` plays two of a run's kept networks against each other: `--games` games (128) at `--sims` simulations a move (50). With `--openings scripts/openings.epd` it plays each opening in the file from both sides instead; from the start position, trained networks repeat many of their games. Setting `eval_games` makes each new network also play the one it was trained from, with the result in `history.csv`; it's off by default, since early networks draw nearly all those games.
 
 **Moving a run between machines**
 

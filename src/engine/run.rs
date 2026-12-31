@@ -21,13 +21,18 @@
 //! going and at most the training of the generation in progress; the generation's finished games
 //! are kept, and it plays only the rest when the run continues.
 
-use crate::engine::{
-    mcts::{MctsConfig, SearchOptions},
-    model::TransformerModel,
-    model::TransformerModelConfig,
-    samples::{read_samples, RecordedGame, Sample, SampleWriter},
-    self_play::{play_match, progress_line, MatchScore, SelfPlay, SelfPlayConfig, SelfPlayStats},
-    training::{load_model, remove_optimizer_state, Losses, Trainer},
+use crate::{
+    chess::State,
+    engine::{
+        mcts::{MctsConfig, SearchOptions},
+        model::TransformerModel,
+        model::TransformerModelConfig,
+        samples::{read_samples, RecordedGame, Sample, SampleWriter},
+        self_play::{
+            play_match, progress_line, MatchScore, SelfPlay, SelfPlayConfig, SelfPlayStats,
+        },
+        training::{load_model, remove_optimizer_state, Losses, Trainer},
+    },
 };
 use burn::{
     config::Config,
@@ -505,15 +510,22 @@ fn train_generation<T: AutodiffBackend>(
 pub(crate) const EVAL_SAMPLING_PLIES: usize = 8;
 
 /// Plays `games` games between generations `first` and `second`, without root noise, returning the
-/// first's score.
+/// first's score. With `openings`, the games start from those instead of sampling their first
+/// moves.
 pub(crate) fn play_generations<P: Backend>(
     run: &Run,
     [first, second]: [usize; 2],
     games: usize,
     n_sims: usize,
     n_parallel: usize,
+    openings: &[State],
     device: &P::Device,
 ) -> io::Result<MatchScore> {
+    let sampling_plies = if openings.is_empty() {
+        EVAL_SAMPLING_PLIES
+    } else {
+        0
+    };
     let networks = [
         run.load_network::<P>(first, device)?,
         run.load_network::<P>(second, device)?,
@@ -522,7 +534,7 @@ pub(crate) fn play_generations<P: Backend>(
         .with_n_parallel(n_parallel)
         .with_n_games(games)
         .with_max_plies(run.config.max_plies)
-        .with_sampling_plies(EVAL_SAMPLING_PLIES)
+        .with_sampling_plies(sampling_plies)
         .with_noise_fraction(0.0)
         .with_seed(derive_seed(
             run.config.seed,
@@ -532,6 +544,7 @@ pub(crate) fn play_generations<P: Backend>(
         [&networks[0], &networks[1]],
         &run.config.mcts(n_sims),
         &config,
+        openings,
         device,
     ))
 }
@@ -551,6 +564,7 @@ fn evaluate<P: Backend>(
         config.eval_games,
         config.eval_sims,
         n_parallel.min(config.eval_games),
+        &[],
         device,
     )?;
     println!(

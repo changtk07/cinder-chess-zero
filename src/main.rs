@@ -23,7 +23,11 @@ use burn::{
         bf16, f16,
     },
 };
-use std::{path::PathBuf, str::FromStr, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::Instant,
+};
 
 const USAGE: &str = "\
 Usage: cinder <command> [--backend cpu|cuda|cuda-f16|cuda-bf16]
@@ -41,7 +45,9 @@ Commands:
                       gdrive:cinder-runs; --sync also fetches a run this machine lacks
   match <dir> <generation> <generation> [--games 128] [--sims 50] [--parallel 128]
                       play two of a run's kept networks against each other, and
-                      report the first's score
+                      report the first's score. --openings <file> starts the games
+                      from a file of positions, one FEN or EPD a line, each played with
+                      both colours; --games then defaults to all of them
   uci <dir> <generation> [--sims 800]
                       play one of a run's kept networks over the UCI protocol, for chess
                       GUIs; a go without limits searches --sims simulations
@@ -313,12 +319,27 @@ fn play_match<B: Backend>(mut args: Vec<String>, device: &B::Device) {
     let dir: PathBuf = take_required(&mut args, "run directory");
     let first: usize = take_required(&mut args, "first generation");
     let second: usize = take_required(&mut args, "second generation");
-    let games: usize = take_parsed_option(&mut args, "--games", 128);
+    let openings = take_option(&mut args, "--openings")
+        .map(|path| read_openings(Path::new(&path)).unwrap_or_else(|error| fail(&error)))
+        .unwrap_or_default();
+    let default_games = if openings.is_empty() {
+        128
+    } else {
+        2 * openings.len()
+    };
+    let games: usize = take_parsed_option(&mut args, "--games", default_games);
     let n_sims: usize = take_parsed_option(&mut args, "--sims", 50);
     let n_parallel: usize = take_parsed_option(&mut args, "--parallel", 128);
     reject_leftovers(&args);
     if games == 0 || n_parallel == 0 || n_sims < 2 {
         usage_error("--games and --parallel must be at least 1, and --sims at least 2");
+    }
+    if !openings.is_empty() && games > 2 * openings.len() {
+        usage_error(&format!(
+            "{} openings only make {} different games",
+            openings.len(),
+            2 * openings.len()
+        ));
     }
 
     let run = Run::open(&dir).unwrap_or_else(|error| fail(&error));
@@ -329,21 +350,45 @@ fn play_match<B: Backend>(mut args: Vec<String>, device: &B::Device) {
         games,
         n_sims,
         n_parallel.min(games),
+        &openings,
         device,
     )
     .unwrap_or_else(|error| fail(&error));
     println!(
         "Generation {first} against {second}: {} wins, {} draws ({} at the ply limit), {} losses, \
-         scoring {:.3}, {:+.0} Elo; {:.0} plies on average, in {:.0}s",
+         scoring {:.3}, {:+.0} Elo; {} different games, {:.0} plies on average, in {:.0}s",
         score.wins,
         score.draws,
         score.stopped,
         score.losses,
         score.score(),
         score.elo(),
+        score.distinct,
         score.average_plies(),
         start.elapsed().as_secs_f64()
     );
+}
+
+// Positions from a file with a FEN or EPD on each line, of which only the first four fields count
+fn read_openings(path: &Path) -> std::io::Result<Vec<State>> {
+    let error = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+    let openings: Vec<State> = std::fs::read_to_string(path)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().take(4).collect();
+            if fields.len() < 4 {
+                return Err(error(format!("{}: not a position: {line}", path.display())));
+            }
+            State::parse_fen(&format!("{} 0 1", fields.join(" ")))
+                .map_err(|e| error(format!("{}: {e}: {line}", path.display())))
+        })
+        .collect::<Result<_, _>>()?;
+    if openings.is_empty() {
+        return Err(error(format!("{} has no positions", path.display())));
+    }
+    Ok(openings)
 }
 
 fn play_uci<B: Backend>(mut args: Vec<String>, device: &B::Device) {

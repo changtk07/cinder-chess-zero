@@ -9,7 +9,10 @@ use crate::{
 use burn::{config::Config, tensor::backend::Backend};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use rand_distr::{Distribution, Gamma};
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -93,6 +96,10 @@ struct Game {
     // Each game has its own generator, so its moves don't depend on the other games
     rng: StdRng,
     ply: usize,
+    // Who moved first: black in some openings
+    first_turn: Color,
+    // Moves played since the start or the opening
+    moves: Vec<Move>,
     // Simulations in the searches already finished this game
     n_sims: usize,
     // Whether the current search is a full one, which becomes a training sample
@@ -114,6 +121,8 @@ impl Game {
             search: Search::new(mcts_config.clone()),
             rng: StdRng::seed_from_u64(seed),
             ply: 0,
+            first_turn: Color::White,
+            moves: vec![],
             n_sims: 0,
             full_search: true,
             pending: vec![],
@@ -126,9 +135,17 @@ impl Game {
         self.state = State::new();
         self.search.reset();
         self.ply = 0;
+        self.first_turn = Color::White;
+        self.moves.clear();
         self.n_sims = 0;
         self.pending.clear();
         self.choose_search(config);
+    }
+
+    // Starts from `opening` instead of the start position, before any search
+    fn set_opening(&mut self, opening: &State) {
+        self.first_turn = opening.turn;
+        self.state = opening.clone();
     }
 
     // Makes the next search a full or a fast one. Draws from the generator only when searches can
@@ -179,6 +196,7 @@ impl Game {
             }
 
             self.state.make_move(mv);
+            self.moves.push(mv);
             self.ply += 1;
 
             if let Some(result) = self.result(config) {
@@ -210,7 +228,7 @@ impl Game {
     // Which of two networks the current search is for, given the one playing white: the side to
     // move at the search's root, which changes every ply
     fn network_to_move(&self, white: usize) -> usize {
-        if self.ply.is_multiple_of(2) {
+        if self.ply.is_multiple_of(2) == (self.first_turn == Color::White) {
             white
         } else {
             1 - white
@@ -411,6 +429,8 @@ pub(crate) struct MatchScore {
     pub(crate) losses: usize,
     /// Of the draws, games stopped at the ply limit
     pub(crate) stopped: usize,
+    /// Games that differ from all the others. Repeats add nothing to what the score says.
+    pub(crate) distinct: usize,
     /// Plies played in all games together
     pub(crate) plies: usize,
 }
@@ -440,22 +460,33 @@ impl MatchScore {
 
 /// Plays `config.n_games` games between two networks, `config.n_parallel` at a time, the first
 /// network playing white in every other game, and returns the first network's score. Each search
-/// uses only the network whose move it's for. Root noise and move sampling follow `config`, which
-/// should keep a few plies of sampling so that the games differ.
+/// uses only the network whose move it's for. Each of `openings` starts two games, one with each
+/// network playing white; without any, every game starts from the start position. Root noise and
+/// move sampling follow `config`, which should keep a few plies of sampling without openings, or
+/// the games are all the same.
 pub(crate) fn play_match<B: Backend>(
     networks: [&TransformerModel<B>; 2],
     mcts_config: &MctsConfig,
     config: &SelfPlayConfig,
+    openings: &[State],
     device: &B::Device,
 ) -> MatchScore {
+    let opening = |i: usize| (!openings.is_empty()).then(|| i / 2 % openings.len());
     let n_slots = config.n_parallel.min(config.n_games);
     let mut seeds = StdRng::seed_from_u64(config.seed);
-    // Each game, with the index of the network playing white
+    // Each game, with its number: the first network plays white in the even ones
     let mut games: Vec<(Game, usize)> = (0..n_slots)
-        .map(|i| (Game::new(mcts_config, config, seeds.random()), i % 2))
+        .map(|i| {
+            let mut game = Game::new(mcts_config, config, seeds.random());
+            if let Some(index) = opening(i) {
+                game.set_opening(&openings[index]);
+            }
+            (game, i)
+        })
         .collect();
     let mut n_started = n_slots;
     let mut score = MatchScore::default();
+    let mut played = HashSet::new();
 
     loop {
         let mut i = 0;
@@ -464,7 +495,14 @@ pub(crate) fn play_match<B: Backend>(
                 i += 1;
                 continue;
             };
-            let white = games[i].1;
+            let number = games[i].1;
+            let white = number % 2;
+            let moves = std::mem::take(&mut games[i].0.moves);
+            score.distinct += usize::from(played.insert((
+                white,
+                opening(number),
+                moves.iter().map(|mv| mv.0).collect::<Vec<_>>(),
+            )));
             match record.result {
                 GameResult::WhiteWins if white == 0 => score.wins += 1,
                 GameResult::BlackWins if white == 1 => score.wins += 1,
@@ -481,9 +519,12 @@ pub(crate) fn play_match<B: Backend>(
                 games.remove(i);
                 continue;
             }
-            let (game, white) = &mut games[i];
+            let (game, number) = &mut games[i];
             game.restart(config);
-            *white = n_started % 2;
+            if let Some(index) = opening(n_started) {
+                game.set_opening(&openings[index]);
+            }
+            *number = n_started;
             n_started += 1;
             let record = game.advance(config, false);
             debug_assert!(
@@ -501,7 +542,7 @@ pub(crate) fn play_match<B: Backend>(
         // is changes every step, so the batches are padded to reuse a few sizes.
         for (network, model) in networks.iter().enumerate() {
             let searching: Vec<usize> = (0..games.len())
-                .filter(|&i| games[i].0.network_to_move(games[i].1) == network)
+                .filter(|&i| games[i].0.network_to_move(games[i].1 % 2) == network)
                 .collect();
             if searching.is_empty() {
                 continue;
@@ -799,6 +840,7 @@ mod tests {
                 [&first, &second],
                 &mcts_config,
                 &config,
+                &[],
                 &Default::default(),
             )
         };
@@ -806,6 +848,42 @@ mod tests {
         let score = play();
         assert_eq!(score.games(), 6);
         assert_eq!(play(), score);
+    }
+
+    #[test]
+    fn each_opening_is_played_with_both_colours() {
+        // Mate in one for the side to move, white and then black, which the solver always plays
+        let openings = [
+            State::from_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1"),
+            State::from_fen("r5k1/8/8/8/8/8/5PPP/6K1 b - - 0 1"),
+        ];
+        let play = |n_games| {
+            // One slot, so later games go through a restart
+            let config = SelfPlayConfig::new()
+                .with_n_parallel(1)
+                .with_n_games(n_games)
+                .with_noise_fraction(0.0)
+                .with_sampling_plies(0);
+            let mcts_config = MctsConfig::new().with_n_sims(200);
+            let networks = [&tiny_model(), &tiny_model()];
+            play_match(
+                networks,
+                &mcts_config,
+                &config,
+                &openings,
+                &Default::default(),
+            )
+        };
+
+        // The first network moves first in games 0 and 3: white in the first opening, black in
+        // the second
+        let score = play(4);
+        assert_eq!((score.wins, score.losses, score.plies), (2, 2, 4));
+        assert_eq!(score.distinct, 4);
+
+        // Playing the openings again only repeats the games
+        let score = play(8);
+        assert_eq!((score.games(), score.distinct), (8, 4));
     }
 
     #[test]
