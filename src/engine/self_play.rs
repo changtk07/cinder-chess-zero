@@ -43,6 +43,10 @@ pub(crate) struct SelfPlayConfig {
     full_search_share: f64,
     #[config(default = 50)]
     fast_sims: usize,
+    /// Taken off every move's visit count in the samples, down to 0, so moves a search only looked
+    /// at once or so don't become targets. The moves played still follow the full counts.
+    #[config(default = 0)]
+    pruned_visits: usize,
     /// Seeds one generator that seeds each slot's own, so no two slots or seeds share a stream
     #[config(default = 0)]
     seed: u64,
@@ -182,15 +186,7 @@ impl Game {
             if self.full_search {
                 self.pending.push(PendingSample {
                     fen: self.state.to_fen(),
-                    visits: search_result
-                        .visits
-                        .iter()
-                        .map(|&(mv, n_visits)| {
-                            let n_visits =
-                                u16::try_from(n_visits).expect("visit counts fit in 16 bits");
-                            (mv, n_visits)
-                        })
-                        .collect(),
+                    visits: recorded_visits(&search_result.visits, config.pruned_visits),
                     turn: self.state.turn,
                 });
             }
@@ -273,6 +269,23 @@ impl Game {
             None => (self.ply >= config.max_plies).then_some(GameResult::PlyLimit),
         }
     }
+}
+
+// The visit counts a sample keeps: each less `pruned`, or as they are if that leaves none
+fn recorded_visits(visits: &[(Move, usize)], pruned: usize) -> Vec<(Move, u16)> {
+    let pruned = if visits.iter().any(|&(_, n_visits)| n_visits > pruned) {
+        pruned
+    } else {
+        0
+    };
+    visits
+        .iter()
+        .map(|&(mv, n_visits)| {
+            let n_visits = u16::try_from(n_visits.saturating_sub(pruned))
+                .expect("visit counts fit in 16 bits");
+            (mv, n_visits)
+        })
+        .collect()
 }
 
 /// Plays `n_games` games, `n_parallel` at a time, with one network. See `SelfPlay::play`.
@@ -799,6 +812,56 @@ mod tests {
                 assert_eq!(moves, state.generate_moves().as_slice());
             }
         }
+    }
+
+    #[test]
+    fn pruned_visits_change_only_the_samples() {
+        let model = tiny_model();
+        let (_, games) = play(&model, 0);
+        let (_, pruned_games) = play_with(&model, &test_config(0).with_pruned_visits(1));
+
+        let mut n_changed = 0;
+        assert_eq!(games.len(), pruned_games.len());
+        for ((record, samples), (pruned_record, pruned_samples)) in games.iter().zip(&pruned_games)
+        {
+            assert_eq!(record, pruned_record);
+            assert_eq!(samples.len(), pruned_samples.len());
+            for (sample, pruned) in samples.iter().zip(pruned_samples) {
+                assert_eq!(sample.fen, pruned.fen);
+                assert_eq!(sample.result, pruned.result);
+                let expected: Vec<(Move, u16)> = sample
+                    .visits
+                    .iter()
+                    .map(|&(mv, n)| (mv, n.saturating_sub(1)))
+                    .collect();
+                // A search that never looked at a move twice is kept as it is
+                if expected.iter().all(|&(_, n)| n == 0) {
+                    assert_eq!(pruned.visits, sample.visits);
+                } else {
+                    assert_eq!(pruned.visits, expected);
+                    n_changed += 1;
+                }
+            }
+        }
+        assert!(n_changed > 0);
+    }
+
+    #[test]
+    fn pruning_never_leaves_a_sample_without_visits() {
+        let moves = State::new().generate_moves();
+        let recorded = |counts: [usize; 3], pruned| {
+            let visits: Vec<_> = moves.iter().copied().zip(counts).collect();
+            let recorded = recorded_visits(&visits, pruned);
+            // Every move stays listed, in the same order
+            assert!(recorded.iter().map(|(mv, _)| mv).eq(moves.iter().take(3)));
+            recorded.iter().map(|&(_, n)| n).collect::<Vec<_>>()
+        };
+
+        assert_eq!(recorded([5, 1, 0], 0), [5, 1, 0]);
+        assert_eq!(recorded([5, 1, 0], 1), [4, 0, 0]);
+        assert_eq!(recorded([5, 3, 1], 2), [3, 1, 0]);
+        assert_eq!(recorded([1, 1, 0], 1), [1, 1, 0]);
+        assert_eq!(recorded([2, 1, 0], 3), [2, 1, 0]);
     }
 
     #[test]

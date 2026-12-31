@@ -83,9 +83,10 @@ pub(crate) struct SearchOptions {
     pub(crate) fpu_reduction: Option<f32>,
     /// Boredom: when the side searching is winning, the share of its moves' priors that's spread
     /// evenly over all of them, growing from none right after a capture or pawn move to all of
-    /// this after `PATIENCE` plies without one; 0 is off. Won games otherwise drift to the 50-move
-    /// rule, with the network sure of the win and always liking the same moves.
-    #[config(default = 0.5)]
+    /// this after `PATIENCE` plies without one; 0 is off. At 0.5 it won a few more won endgames in
+    /// play, with a network trained without any of these options, but made no measurable difference
+    /// to training, so it's off by default.
+    #[config(default = 0.0)]
     pub(crate) boredom: f32,
 }
 

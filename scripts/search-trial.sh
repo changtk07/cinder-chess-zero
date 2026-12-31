@@ -56,6 +56,8 @@ config = json.load(open(source))
 config["sync_to"] = None
 # Keeps the network halfway through the trial as well
 config["keep_every"] = 5
+# Both record the visit counts as they are, as when this trial was run
+config["pruned_visits"] = 0
 new = search == "new"
 config["search"] = {
     "twofold_draws": new,

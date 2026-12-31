@@ -69,6 +69,12 @@ pub(crate) struct RunConfig {
     pub(crate) full_search_share: f64,
     #[config(default = 50)]
     pub(crate) fast_sims: usize,
+    /// Taken off every move's visit count in the recorded samples, so moves a search looked at
+    /// once and dropped don't become policy targets. It doesn't change how games are played. Taking
+    /// off 1 made a stronger network in a trial (`docs/training.md`); 0 records the counts as they
+    /// are.
+    #[config(default = 1)]
+    pub(crate) pruned_visits: usize,
     /// How every search of the run's networks works, in self-play, matches and UCI
     #[config(default = "SearchOptions::new()")]
     pub(crate) search: SearchOptions,
@@ -303,6 +309,7 @@ pub(crate) fn train<P: Backend, T: AutodiffBackend>(
             .with_max_plies(config.max_plies)
             .with_full_search_share(config.full_search_share)
             .with_fast_sims(config.fast_sims)
+            .with_pruned_visits(config.pruned_visits)
             .with_seed(seed),
     );
 
@@ -866,7 +873,8 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         // As if written before these settings existed
         saved.as_object_mut().unwrap().remove("eval_sims");
-        saved["search"] = serde_json::json!({ "fpu_reduction": null, "boredom": 0.0 });
+        saved.as_object_mut().unwrap().remove("pruned_visits");
+        saved["search"] = serde_json::json!({ "fpu_reduction": null, "boredom": 0.5 });
         saved["model"]
             .as_object_mut()
             .unwrap()
@@ -879,17 +887,18 @@ mod tests {
             RunConfig::new(tiny_model_config()).eval_sims
         );
         assert_eq!(config.eval_games, 5);
+        assert_eq!(config.pruned_visits, 1);
         assert_eq!(config.model.n_blocks, 1);
         assert_eq!(config.search.fpu_reduction, None);
-        assert_eq!(config.search.boredom, 0.0);
+        assert_eq!(config.search.boredom, 0.5);
         assert!(config.search.solve_mates && config.search.twofold_draws);
 
-        // As runs created before the search had options, which take them all on
+        // As runs created before the search had options, which take all but boredom on
         saved.as_object_mut().unwrap().remove("search");
         fs::write(&path, saved.to_string()).unwrap();
         let search = Run::open(&dir).unwrap().config.search;
         assert_eq!(search.fpu_reduction, Some(0.0));
-        assert_eq!(search.boredom, 0.5);
+        assert_eq!(search.boredom, 0.0);
         assert!(search.solve_mates && search.twofold_draws);
         fs::remove_dir_all(&dir).unwrap();
     }

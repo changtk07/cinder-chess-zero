@@ -38,7 +38,7 @@ It keeps going until you stop it, or for `--generations` generations. Stop it at
 **What a run directory holds**
 
 - `config.json`: the run's [settings](#settings).
-- `samples/`: each generation's games, with a sample per move searched in full: the position, every legal move's visit count, and the game's result for the side to move. Games stopped at the ply limit count as draws. The format is described in `src/engine/samples.rs`.
+- `samples/`: each generation's games, with a sample per move searched in full: the position, every legal move's visit count (less `pruned_visits`), and the game's result for the side to move. Games stopped at the ply limit count as draws. The format is described in `src/engine/samples.rs`.
 - `checkpoints/`: the latest two networks with their optimizer state, and the networks of generation 0 and every tenth generation (`keep_every`) without it.
 - `history.csv`: a line per generation with its games' results and the training losses. The value loss is worth comparing with `result_entropy`, what predicting the same win, draw and loss shares for every position would score.
 
@@ -67,6 +67,7 @@ A run's settings are in its `config.json`. The options in brackets set them when
 | `n_sims` (`--sims`) | 200 | Visits a full search gives the position, counting those kept from the move before |
 | `full_search_share` | 0.25 | The share of moves searched in full, which become training samples |
 | `fast_sims` | 50 | Visits for the other moves, which only keep the game going |
+| `pruned_visits` | 1 | Taken off each move's visit count in the samples, so moves a search looked at once and dropped don't become targets; 0 for none |
 | `max_plies` | 512 | Games longer than this are stopped and count as draws |
 | `steps_per_generation` (`--steps`) | 1,000 | Optimizer steps per generation |
 | `batch_size` | 256 | Positions per step |
@@ -87,11 +88,12 @@ The settings under `search` change AlphaZero's search, mostly to finish won game
 | `twofold_draws` | true | A position's second occurrence scores as a draw, not just its third | false |
 | `solve_mates` | true | Proves forced mates, and always plays a proven win | false |
 | `fpu_reduction` | 0 | Untried moves score as the position's own value instead of as draws, less this times the square root of the priors already tried | null |
-| `boredom` | 0.5 | When a winning side makes no capture or pawn move, it spreads up to this share of its attention evenly over all its moves, growing over 20 plies | 0 |
+| `boredom` | 0 | At 0.5, when a winning side makes no capture or pawn move, it spreads up to this share of its attention evenly over all its moves, growing over 20 plies | 0 |
 
-They're on even for runs created before these settings existed. To keep AlphaZero's search in a run, add this to its `config.json`:
+The first three are on even for runs created before these settings existed, and so is `pruned_visits`. Boredom is off because it made no measurable difference to training; 0.5 is worth trying in play. To keep AlphaZero's search and targets in a run, add this to its `config.json`:
 
 ```json
+"pruned_visits": 0,
 "search": {"twofold_draws": false, "solve_mates": false, "fpu_reduction": null, "boredom": 0.0}
 ```
 
@@ -165,7 +167,6 @@ The measurements behind these are in the [performance notes](docs/performance.md
 
 ### Next
 
-- [ ] A trial of the search changes in training: ten generations from checkpoint 300 with them against ten without (`scripts/search-trial.sh`)
 - [ ] The long run, at generation 300 so far
 - [ ] A faster network, which is now about 95% of self-play time
 - [ ] Endgame tablebases (Syzygy) at play time: perfect play once five or six pieces are left. The five-piece tables take about 1 GB, the six-piece about 150 GB.
@@ -194,6 +195,7 @@ The measurements behind these are in the [performance notes](docs/performance.md
 - [x] Strength against Stockfish at fixed levels (`scripts/stockfish-match.sh`), since a run's matches against itself don't add up. Generation 300 lost every game, because it barely values material.
 - [x] Search changes that finish won games: generation 300 won 93.4% of won endgames at 50 simulations a move, against 80.5% without them
 - [x] Shared helpers for special moves and sliding attacks, and 24-byte search tree nodes
+- [x] Trials of the search changes in training, which led to cleaner policy targets (`pruned_visits`)
 
 ## License
 

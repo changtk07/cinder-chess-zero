@@ -397,4 +397,37 @@ In self-play as a run plays it, with noise, kept trees and a quarter of moves se
 - **The policy targets are much less sharp** in won endgames. That's partly the point, since the old targets were sure of moves that led nowhere, but most of it comes before boredom is at full strength, and it could teach the network a vaguer policy. Only training can tell.
 - **Material with many pieces left converts no better.** The changes finish won endgames; they don't fix the blind spot above by themselves.
 
-Next is the trial, `scripts/search-trial.sh`: ten generations from checkpoint 300 with the four changes against ten without, then matches between the two networks with each search. If the policy gets vaguer, lower `boredom` or raise `fpu_reduction` first.
+Whether training on such games makes a stronger network is measured below.
+
+### Training with the search changes, from generation 300
+
+Run on 2026-12-30 and 31 on the laptop. Each copy of checkpoint 300 trained ten generations at the long run's settings and from the same seed, differing only in the settings below. The first two are `scripts/search-trial.sh`.
+
+`pruned_visits` was added after the first two. The untried-move score gives many moves a single visit, and the counts taught the network to like each of them a little. Pruning takes one visit off every move in the recorded samples, so those moves drop out of the targets, while the games are played as before.
+
+Self-play in the last of the ten generations:
+
+| copy | won endgames won | draws | targets' entropy |
+|---|---|---|---|
+| old: AlphaZero's search | 83.7% | 22% | 1.40 |
+| four: the four changes, boredom 0.5 | 95.7% | 8% | 2.08 |
+| pruned: `pruned_visits` 1, boredom 0 | 96.9% | 9% | 1.61 |
+| pruned + boredom: `pruned_visits` 1, boredom 0.5 | 96.1% | 9% | 1.67 |
+
+Matches between the final networks, at 50 simulations a move, from both sides of the 160 openings (`match --openings scripts/openings.epd`, 320 games each). Elo with 95% ranges, with both sides using the old search and then the four changes:
+
+| match | both with the old search | both with the four changes |
+|---|---|---|
+| four against old | −21 (−51 to +9) | +32 (−4 to +68) |
+| pruned against old | +30 (0 to +61) | +88 (+51 to +126) |
+| pruned against four | +38 (+7 to +70) | +48 (+12 to +85) |
+| pruned + boredom against four | +83 (+52 to +115) | +16 (−20 to +53) |
+| pruned + boredom against pruned | +8 (−25 to +40) | −18 (−55 to +17) |
+
+- **The four changes alone didn't make a measurably stronger network**, though their games finish. Their targets got vaguer every generation, from an entropy of 1.85 to 2.08.
+- **Pruning carries the gain:** +49 (+25 to +73) over both matches where it's the only difference.
+- **Boredom makes no measurable difference to training:** −5 (−30 to +19) over both matches. So the defaults are `pruned_visits` 1 and `boredom` 0. Its gain in play, above, was with a network trained without any of the changes, and hasn't been measured with these.
+- **The untried-move score makes most of the vagueness.** In generation 300's self-play the entropy is 1.40 with all four off and 1.85 with all on. With one of them off it's 1.45 without the untried-move score, 1.75 without boredom, 1.81 without the mate solver and 1.84 without the repetition fix.
+- **A partial `fpu_reduction` isn't a way out.** With boredom off, 0.1, 0.2 and 0.4 brought the entropy to 1.64, 1.55 and 1.39, but won only 89–92% of won endgames, against 97% at 0.
+- **Each copy was trained once**, so the ranges cover luck in the matches but not in training, and none of these networks has played Stockfish.
+- **Matches from the start position repeat themselves.** In two of the trial's first matches, only 63 and 150 of 256 games were different. The long run's ten-generation matches above started there too, so their Elo is less certain than it looks.
