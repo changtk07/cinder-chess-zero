@@ -75,6 +75,7 @@ A run's settings are in its `config.json`. The options in brackets set them when
 | `batch_size` | 256 | Positions per step |
 | `window_generations` | 4 | Training draws from the games of this many latest generations |
 | `value_lambda` | 0.85 | The share of the game's result in the value's targets, going back a sample at a time; the rest is what the network expected at the next sample. 1 for the bare result |
+| `mirror` | true | Mirrors positions left to right half the times they're drawn, once neither side can castle |
 | `learning_rate` | 0.0003 | Reached after `warmup_steps` |
 | `warmup_steps` | 500 | Steps over which the learning rate rises from zero |
 | `weight_decay` | 0.0001 | AdamW's weight decay |
@@ -93,11 +94,12 @@ The settings under `search` change AlphaZero's search, mostly to finish won game
 | `fpu_reduction` | 0 | Untried moves score as the position's own value instead of as draws, less this times the square root of the priors already tried | null |
 | `boredom` | 0 | At 0.5, when a winning side makes no capture or pawn move, it spreads up to this share of its attention evenly over all its moves, growing over 20 plies | 0 |
 
-The first three are on even for runs created before these settings existed, and so are `pruned_visits` and `value_lambda`. Boredom is off because it made no measurable difference to training; 0.5 is worth trying in play. To keep AlphaZero's search and targets in a run, add this to its `config.json`:
+The first three are on even for runs created before these settings existed, and so are `pruned_visits`, `value_lambda` and `mirror`. Boredom is off because it made no measurable difference to training; 0.5 is worth trying in play. To keep AlphaZero's search and targets in a run, add this to its `config.json`:
 
 ```json
 "pruned_visits": 0,
 "value_lambda": 1.0,
+"mirror": false,
 "search": {"twofold_draws": false, "solve_mates": false, "fpu_reduction": null, "boredom": 0.0}
 ```
 
@@ -160,7 +162,7 @@ burn's wgpu backend isn't enabled, so the GPU path is CUDA.
 **Training** (`src/engine/run.rs`, `src/engine/training.rs`)
 
 - The policy learns each search's visit distribution, and the value each game's result blended with what the network expected later in the game (TD(λ)), both by cross-entropy, with AdamW and gradient clipping.
-- The bare results would be learned by heart: all of a game's positions share one.
+- The bare results would be learned by heart: all of a game's positions share one. Mirroring positions helps against that too.
 - Games still going when a generation ends are finished by the next generation's network.
 - Checkpoints are stored at full precision, so a run continues on any backend, and every file is written so that the process can be stopped at any point.
 

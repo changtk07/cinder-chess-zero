@@ -57,6 +57,11 @@ impl Move {
         (self.from(), self.to(), self.move_type())
     }
 
+    /// The same move on a board mirrored left to right. Castling has no mirror image.
+    pub(crate) const fn mirrored(self) -> Self {
+        Self(self.0 ^ (7 << 10) ^ (7 << 4))
+    }
+
     pub(crate) const fn from(self) -> Position {
         Position(((self.0 >> 10) & 0x3F) as u8)
     }

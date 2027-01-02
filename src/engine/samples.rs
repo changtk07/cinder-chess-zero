@@ -43,6 +43,36 @@ impl Sample {
     pub(crate) fn white_to_move(&self) -> bool {
         self.fen.split(' ').nth(1) == Some("w")
     }
+
+    /// The sample with its board mirrored left to right, or `None` if either side may still
+    /// castle: everything else in chess plays the same on a mirrored board.
+    pub(crate) fn mirrored(&self) -> Option<Sample> {
+        let fields: Vec<&str> = self.fen.split(' ').collect();
+        let &[board, side, "-", en_passant, ref clocks @ ..] = fields.as_slice() else {
+            return None;
+        };
+        let ranks: Vec<String> = board
+            .split('/')
+            .map(|rank| rank.chars().rev().collect())
+            .collect();
+        let en_passant = match en_passant.as_bytes() {
+            &[file, rank] => format!("{}{}", (b'a' + b'h' - file) as char, rank as char),
+            _ => en_passant.to_string(),
+        };
+        Some(Sample {
+            fen: format!(
+                "{} {side} - {en_passant} {}",
+                ranks.join("/"),
+                clocks.join(" ")
+            ),
+            visits: self
+                .visits
+                .iter()
+                .map(|&(mv, n_visits)| (mv.mirrored(), n_visits))
+                .collect(),
+            result: self.result,
+        })
+    }
 }
 
 pub(crate) struct SampleWriter {
@@ -353,6 +383,45 @@ mod tests {
         assert_eq!(games, [&vec![complete], &vec![appended]]);
         assert_eq!(file.truncated_bytes, 0);
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn mirrored_samples_hold_the_mirrored_positions_moves() {
+        let fens = [
+            // An en passant capture, promotions, and both sides to move
+            "8/8/3p4/1Pp4r/1K3p2/6k1/4P1P1/1R6 w - c6 0 3",
+            "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1",
+            "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+        ];
+        for fen in fens {
+            let original = sample(fen, 1);
+            let mirrored = original.mirrored().unwrap();
+            assert_ne!(mirrored.fen, original.fen);
+            assert_eq!(mirrored.result, 1);
+
+            let bits = |moves: &mut dyn Iterator<Item = Move>| {
+                let mut bits: Vec<u16> = moves.map(|mv| mv.0).collect();
+                bits.sort();
+                bits
+            };
+            let legal = State::from_fen(&mirrored.fen).generate_moves();
+            assert_eq!(
+                bits(&mut mirrored.visits.iter().map(|&(mv, _)| mv)),
+                bits(&mut legal.iter().copied()),
+                "{fen} -> {}",
+                mirrored.fen
+            );
+            assert_eq!(mirrored.mirrored().unwrap(), original);
+        }
+
+        let pawn = sample("8/8/3p4/1Pp4r/1K3p2/6k1/4P1P1/1R6 w - c6 0 3", 0);
+        assert_eq!(
+            pawn.mirrored().unwrap().fen,
+            "8/8/4p3/r4pP1/2p3K1/1k6/1P1P4/6R1 w - f6 0 3"
+        );
+        for fen in [START_FEN, "r3k3/8/8/8/8/8/8/4K3 w q - 0 1"] {
+            assert_eq!(sample(fen, 0).mirrored(), None);
+        }
     }
 
     #[test]

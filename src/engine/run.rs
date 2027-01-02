@@ -102,6 +102,10 @@ pub(crate) struct RunConfig {
     /// which the value learned by heart; 0.85 made a much stronger network (`docs/training.md`).
     #[config(default = 0.85)]
     pub(crate) value_lambda: f32,
+    /// Mirrors a position left to right half the times training draws it, unless either side may
+    /// still castle
+    #[config(default = true)]
+    pub(crate) mirror: bool,
     #[config(default = 3e-4)]
     pub(crate) learning_rate: f64,
     /// The learning rate rises linearly from zero over the run's first steps
@@ -565,7 +569,10 @@ fn train_generation<T: AutodiffBackend>(
     )
     .map_err(|error| io::Error::other(format!("can't load checkpoint: {error:?}")))?;
 
-    let mut rng = StdRng::seed_from_u64(derive_seed(config.seed, &[TRAINING, generation as u64]));
+    let seeded =
+        |stream| StdRng::seed_from_u64(derive_seed(config.seed, &[stream, generation as u64]));
+    let mut rng = seeded(TRAINING);
+    let mut mirror_rng = seeded(MIRRORING);
     let first_step = generation * config.steps_per_generation;
     let mut losses = Vec::with_capacity(config.steps_per_generation);
     let start = Instant::now();
@@ -575,7 +582,21 @@ fn train_generation<T: AutodiffBackend>(
         let drawn: Vec<usize> = (0..config.batch_size)
             .map(|_| rng.random_range(0..samples.len()))
             .collect();
-        let batch: Vec<&Sample> = drawn.iter().map(|&i| &samples[i]).collect();
+        let mirrored: Vec<Option<Sample>> = drawn
+            .iter()
+            .map(|&i| {
+                if config.mirror && mirror_rng.random() {
+                    samples[i].mirrored()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let batch: Vec<&Sample> = drawn
+            .iter()
+            .zip(&mirrored)
+            .map(|(&i, mirrored)| mirrored.as_ref().unwrap_or(&samples[i]))
+            .collect();
         let batch_targets: Vec<WinDrawLoss> = drawn.iter().map(|&i| targets[i]).collect();
         let warmup = (first_step + step + 1) as f64 / config.warmup_steps.max(1) as f64;
         let learning_rate = config.learning_rate * warmup.min(1.0);
@@ -792,6 +813,7 @@ fn append_history(run: &Run, summary: &GenerationSummary) -> io::Result<()> {
 const SELF_PLAY: u64 = 0;
 const TRAINING: u64 = 1;
 const EVALUATION: u64 = 2;
+const MIRRORING: u64 = 3;
 
 // A seed for one part of the run, mixing in `parts` with SplitMix64's finalizer, so that no two
 // generations or parts share a stream
@@ -989,7 +1011,7 @@ mod tests {
     #[test]
     fn training_on_bare_results_needs_no_predictions() {
         let dir = temp_dir("results");
-        let config = tiny_config().with_value_lambda(1.0);
+        let config = tiny_config().with_value_lambda(1.0).with_mirror(false);
         let run = Run::create::<T>(&dir, config, &Default::default()).unwrap();
         train_generations(&run, 1);
         assert!(!dir.join("values").exists());
@@ -1043,6 +1065,7 @@ mod tests {
         saved.as_object_mut().unwrap().remove("eval_sims");
         saved.as_object_mut().unwrap().remove("pruned_visits");
         saved.as_object_mut().unwrap().remove("value_lambda");
+        saved.as_object_mut().unwrap().remove("mirror");
         saved["search"] = serde_json::json!({ "fpu_reduction": null, "boredom": 0.5 });
         saved["model"]
             .as_object_mut()
@@ -1058,6 +1081,7 @@ mod tests {
         assert_eq!(config.eval_games, 5);
         assert_eq!(config.pruned_visits, 1);
         assert_eq!(config.value_lambda, 0.85);
+        assert!(config.mirror);
         assert_eq!(config.model.n_blocks, 1);
         assert_eq!(config.search.fpu_reduction, None);
         assert_eq!(config.search.boredom, 0.5);

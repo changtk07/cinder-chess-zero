@@ -59,6 +59,7 @@ config["keep_every"] = 5
 # Both record the visit counts as they are, as when this trial was run
 config["pruned_visits"] = 0
 config["value_lambda"] = 1.0
+config["mirror"] = False
 new = search == "new"
 config["search"] = {
     "twofold_draws": new,
