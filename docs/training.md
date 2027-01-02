@@ -340,7 +340,7 @@ Both were measured with the batched UCI search in two tests:
 
 - **Little changes.** Both together shortened the median win from 69 plies to 53. The other differences are within noise.
 - **Draws are lack of progress.** The unchanged search's 25 draws were 14 by repetition, 6 by the 50-move rule, 3 stalemates and 2 by insufficient material. Of the 13 positions the network scored under a pawn up, it drew 10.
-- **More search barely helps.** The search that evaluates one position at a time blundered 19.2% of the time at 50 nodes and 17.2% at 800. The batched search blundered 18.8% at 50 and 19.0% at 800. A deeper search still trusts the same values.
+- **More search barely helps.** The search that evaluates one position at a time blundered 19.2% of the time at 50 nodes and 17.2% at 800. The batched search blundered 18.8% at 50 and 19.0% at 800. A deeper search still trusts the same values. (400 positions were too few to tell: on 1,600, generation 340 blundered 19.5% at 50, 16.8% at 200 and 14.8% at 800.)
 - **The fix has to change what training sees.** Next is ten generations from checkpoint 300 with both changes in self-play, against `runs/long` itself. After that, a moves-left head, or the search's value mixed into the value target. Tablebases stay out of training, so the run still learns from the rules alone.
 
 ### Finishing won games, on generation 300
@@ -431,3 +431,43 @@ Matches between the final networks, at 50 simulations a move, from both sides of
 - **A partial `fpu_reduction` isn't a way out.** With boredom off, 0.1, 0.2 and 0.4 brought the entropy to 1.64, 1.55 and 1.39, but won only 89–92% of won endgames, against 97% at 0.
 - **Each copy was trained once**, so the ranges cover luck in the matches but not in training, and none of these networks has played Stockfish.
 - **Matches from the start position repeat themselves.** In two of the trial's first matches, only 63 and 150 of 256 games were different. The long run's ten-generation matches above started there too, so their Elo is less certain than it looks.
+
+### Generations 300 to 370
+
+The run continued on 2026-12-31 on the laptop, with the defaults of the last section and a new seed. From generation 330, recorded moves are searched at 800 simulations instead of 200 (next section). Each ten generations against the ten before, from the 160 openings with the run's own search, 320 games at 50 simulations a move and, from 330, another 320 at 100. Elo with 95% ranges:
+
+| match | Elo |
+|---|---|
+| 310 against 300 | +115 (+78 to +154) |
+| 320 against 310 | +46 (+10 to +83) |
+| 330 against 320 | +49 (+24 to +75) |
+| 340 against 330 | +72 (+46 to +99) |
+| 350 against 340 | +43 (+17 to +70) |
+| 360 against 350 | +64 (+38 to +91) |
+| 370 against 360 | +67 (+41 to +94) |
+
+Blunders give a scale from outside the run. They're counted as above, by Stockfish at depth 12, at 200 simulations a move, on 8,000 positions from generations 299, 309, 329 and 339:
+
+| network | blunders |
+|---|---|
+| 330 | 16.6% |
+| 340 | 15.4% |
+| 350 | 15.2% |
+| 360 | 14.4% |
+| 370 | 13.8% |
+| Stockfish at 1 node | 5.4% |
+
+- **It improves, but more slowly than its matches say.** From 330 to 370 blunders fell by 2.8 ± 0.8 points. On half of the positions, the new defaults' ten generations from 300 to 310 took 2.3 ± 1.1 points off.
+- **Won endgames are won.** Generation 349 won 98.8% of them in self-play, and drew under 8% of its games.
+
+### Deeper searches, from generation 330
+
+Run on 2027-01-01. Generations 330 to 340 were trained twice, with 200 and with 800 simulations for the recorded moves, everything else the same.
+
+| network 340, trained with | against 330 | blunders | ten generations took |
+|---|---|---|---|
+| 200 simulations | +9 (−16 to +35) | 16.2% | about 2 hours |
+| 800 simulations | +72 (+46 to +99) | 15.4% | 5.5 hours |
+
+- **800 made the stronger network:** +40 (+15 to +67) in 640 games against each other, and 0.8 ± 0.75 points fewer blunders. So the run continued from it.
+- **It isn't known to be worth its time.** 200 simulations could have trained about 28 generations in those 5.5 hours, which wasn't tried.

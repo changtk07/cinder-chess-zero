@@ -176,7 +176,6 @@ The measurements behind these are in the [performance notes](docs/performance.md
 - Faster attention: its matrix multiplies, a thousand or more tiny products per call, still run far below the GPU's speed.
 - A cache of evaluations, for about 1.1–1.25× the self-play speed at up to about 2 GB of memory.
 - A moves-left head, as in Leela, to prefer shorter wins. On top of the search changes, one trained on generation 300 won no more endgames.
-- More simulations per move in self-play. The evidence so far is against it: a deeper search still trusts the same values, and more games made a stronger network than more full searches.
 - An opening book from deep searches of the positions the first few moves reach, rebuilt for each new network. It would only help the first ten or so moves.
 
 ### Done
@@ -196,6 +195,7 @@ The measurements behind these are in the [performance notes](docs/performance.md
 - [x] Search changes that finish won games: generation 300 won 93.4% of won endgames at 50 simulations a move, against 80.5% without them
 - [x] Shared helpers for special moves and sliding attacks, and 24-byte search tree nodes
 - [x] Trials of the search changes in training, which led to cleaner policy targets (`pruned_visits`)
+- [x] A trial of deeper searches: 800 simulations for the recorded moves instead of 200 made a stronger network in as many generations, at nearly three times the GPU time
 
 ## License
 
