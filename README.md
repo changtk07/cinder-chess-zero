@@ -73,7 +73,7 @@ A run's settings are in its `config.json`. The options in brackets set them when
 | `max_plies` | 512 | Games longer than this are stopped and count as draws |
 | `steps_per_generation` (`--steps`) | 1,000 | Optimizer steps per generation |
 | `batch_size` | 256 | Positions per step |
-| `window_generations` | 4 | Training draws from the games of this many latest generations |
+| `window_generations` | 4 | Training draws from the games of this many latest generations. 16 worked better from generation 340 of the long run; it's untested in a new one |
 | `value_lambda` | 0.85 | The share of the game's result in the value's targets, going back a sample at a time; the rest is what the network expected at the next sample. 1 for the bare result |
 | `mirror` | true | Mirrors positions left to right half the times they're drawn, once neither side can castle |
 | `learning_rate` | 0.0003 | Reached after `warmup_steps` |
@@ -174,7 +174,7 @@ The measurements behind these are in the [performance notes](docs/performance.md
 
 ### Next
 
-- [ ] The long run, at generation 300 so far
+- [ ] The long run, at generation 380 so far
 - [ ] A faster network, which is now about 95% of self-play time
 - [ ] Endgame tablebases (Syzygy) at play time: perfect play once five or six pieces are left. The five-piece tables take about 1 GB, the six-piece about 150 GB.
 
@@ -203,6 +203,7 @@ The measurements behind these are in the [performance notes](docs/performance.md
 - [x] Shared helpers for special moves and sliding attacks, and 24-byte search tree nodes
 - [x] Trials of the search changes in training, which led to cleaner policy targets (`pruned_visits`)
 - [x] A trial of deeper searches: 800 simulations for the recorded moves instead of 200 made a stronger network in as many generations, at nearly three times the GPU time
+- [x] A value that judges positions instead of remembering results (`value_lambda`, `mirror`), the largest gain so far
 
 ## License
 

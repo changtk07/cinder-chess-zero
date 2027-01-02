@@ -471,3 +471,53 @@ Run on 2027-01-01. Generations 330 to 340 were trained twice, with 200 and with 
 
 - **800 made the stronger network:** +40 (+15 to +67) in 640 games against each other, and 0.8 ± 0.75 points fewer blunders. So the run continued from it.
 - **It isn't known to be worth its time.** 200 simulations could have trained about 28 generations in those 5.5 hours, which wasn't tried.
+
+### The value learned results by heart
+
+Found and fixed on 2027-01-02. The value's loss on a generation's games falls each time the network trains on them: 0.73 before, 0.46 after one generation, 0.36 after two and 0.30 after three. On games it hadn't trained on it had barely moved since generation 310, while the policy kept improving: on generation 369's it was 0.71 for network 310 and 0.69 for 369. With more than 20 pieces on the board it was worse than always guessing the average result, 1.03 against 0.92, and it was about twice as sure of itself as it should have been.
+
+**Why:** a game has about 33 recorded positions and one result, and training draws each position about four times. A window of four generations holds 270,000 positions but only 8,192 results, few enough to remember.
+
+Each fix retrained generation 340 to 350 on the run's own saved games, so nothing new was played. Value loss is on 32,590 positions of games from generations 350–353, which none of them trained on, and matches are 320 games at 100 simulations from the openings:
+
+| copy | value loss | with more than 20 pieces | blunders | against no fix |
+|---|---|---|---|---|
+| no fix | 0.736 | 1.02 | 15.2% | |
+| a quarter of the weight on the value loss | 0.721 | 0.99 | 14.7% | +20 (−18 to +57) |
+| `mirror` | 0.658 | 0.97 | 14.4% | +99 (+62 to +139) |
+| `window_generations` 16 | 0.654 | 0.90 | 14.6% | +129 (+91 to +171) |
+| **`value_lambda` 0.85** | **0.584** | **0.84** | **12.7%** | **+209 (+168 to +256)** |
+
+`value_lambda` 0.85 then served as the comparison for a second round:
+
+| copy | value loss | blunders | against `value_lambda` 0.85 |
+|---|---|---|---|
+| `value_lambda` 0.7 | 0.574 | 12.3% | +22 (−15 to +59) |
+| 0.85 + `mirror` | 0.575 | 11.8% | +46 (+10 to +83) |
+| 0.85 + window 16 | 0.581 | 12.0% | +51 (+15 to +89) |
+| **0.85 + both** | **0.570** | **11.3%** | **+65 (+28 to +103)** |
+
+- **The better a fix predicts unseen games, the better it plays.** Blended targets also bring the value's confidence about right.
+- **With all three, 340 to 350 on old games beat what the run gained by 370:** 11.3% blunders against 13.8%, 2.5 ± 0.7 points fewer.
+- **The policy pays a little.** Its loss on unseen games is 0.016 higher with all three than without, mostly from the longer window.
+- **Each copy was trained once**, as above.
+
+With all three, generations 340 to 370 were then retrained on the same saved games, in 47 minutes:
+
+| network 370 | blunders | against the run's own 370 |
+|---|---|---|
+| the run's own | 13.8% | |
+| retrained | 10.0% | +371 (+333 to +418), 640 games |
+
+- **It's far more than the run had gained from the same games.** Its own thirty generations took 1.6 points off the blunders, 15.4% to 13.8%, and retraining took off another 3.8. The games held much more than the network was learning from them.
+- **The value now learns from game to game.** Its loss on each generation's games before training on them fell from 0.75 to about 0.56, where the run's own networks stayed near 0.7.
+- The long run continues from the retrained 370, with `window_generations` 16.
+
+Generations 370 to 380 were the first played by a network trained this way, in 5 hours:
+
+| network 380 | blunders | against the retrained 370 |
+|---|---|---|
+| with the fixes, on new games | 9.5% | +99 (+72 to +126), 640 games |
+
+- **It keeps improving, at about the old pace.** 0.5 ± 0.4 points fewer blunders; from 330 to 370, before the fixes, ten generations took off 0.7 on average. The large gain came once, from games already played.
+- **Results are no longer learned by heart.** On generation 375's games the value loss is 0.592 for network 380, which trained on them for five generations, and 0.604 for network 370, which never did. Before the fixes, three generations of training took it from 0.73 to 0.30.
