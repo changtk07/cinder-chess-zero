@@ -31,7 +31,8 @@ cargo test                       # move generation, game outcome, search and sel
 `train` plays and trains generation after generation in a run directory, creating it on first use. In each generation:
 
 1. The network plays `--games` games (2,048), searching a quarter of its moves in full at `--sims` simulations (200) and the rest at 50.
-2. It trains for `--steps` steps (1,000) of 256 positions drawn from the last four generations' games, and becomes the next generation.
+2. It predicts the results of those games, before training on them.
+3. It trains for `--steps` steps (1,000) of 256 positions drawn from the last four generations' games, and becomes the next generation. The value learns a blend of each game's result and those predictions.
 
 It keeps going until you stop it, or for `--generations` generations. Stop it at any point and run the same command again to continue. That costs at most the games in progress and the current generation's training.
 
@@ -39,8 +40,9 @@ It keeps going until you stop it, or for `--generations` generations. Stop it at
 
 - `config.json`: the run's [settings](#settings).
 - `samples/`: each generation's games, with a sample per move searched in full: the position, every legal move's visit count (less `pruned_visits`), and the game's result for the side to move. Games stopped at the ply limit count as draws. The format is described in `src/engine/samples.rs`.
+- `values/`: what each generation's network expected of its own samples' games before it trained on them, for the value's targets. A missing file is made again by an earlier network the run still has.
 - `checkpoints/`: the latest two networks with their optimizer state, and the networks of generation 0 and every tenth generation (`keep_every`) without it.
-- `history.csv`: a line per generation with its games' results and the training losses. The value loss is worth comparing with `result_entropy`, what predicting the same win, draw and loss shares for every position would score.
+- `history.csv`: a line per generation with its games' results and the training losses. The value loss there is on positions the network trains on again and again. `train` also prints each network's value loss on its own games before it trains on them, which is the one to compare with `result_entropy`, what predicting the same win, draw and loss shares for every position would score.
 
 **Measuring progress**
 
@@ -72,6 +74,7 @@ A run's settings are in its `config.json`. The options in brackets set them when
 | `steps_per_generation` (`--steps`) | 1,000 | Optimizer steps per generation |
 | `batch_size` | 256 | Positions per step |
 | `window_generations` | 4 | Training draws from the games of this many latest generations |
+| `value_lambda` | 0.85 | The share of the game's result in the value's targets, going back a sample at a time; the rest is what the network expected at the next sample. 1 for the bare result |
 | `learning_rate` | 0.0003 | Reached after `warmup_steps` |
 | `warmup_steps` | 500 | Steps over which the learning rate rises from zero |
 | `weight_decay` | 0.0001 | AdamW's weight decay |
@@ -90,10 +93,11 @@ The settings under `search` change AlphaZero's search, mostly to finish won game
 | `fpu_reduction` | 0 | Untried moves score as the position's own value instead of as draws, less this times the square root of the priors already tried | null |
 | `boredom` | 0 | At 0.5, when a winning side makes no capture or pawn move, it spreads up to this share of its attention evenly over all its moves, growing over 20 plies | 0 |
 
-The first three are on even for runs created before these settings existed, and so is `pruned_visits`. Boredom is off because it made no measurable difference to training; 0.5 is worth trying in play. To keep AlphaZero's search and targets in a run, add this to its `config.json`:
+The first three are on even for runs created before these settings existed, and so are `pruned_visits` and `value_lambda`. Boredom is off because it made no measurable difference to training; 0.5 is worth trying in play. To keep AlphaZero's search and targets in a run, add this to its `config.json`:
 
 ```json
 "pruned_visits": 0,
+"value_lambda": 1.0,
 "search": {"twofold_draws": false, "solve_mates": false, "fpu_reduction": null, "boredom": 0.0}
 ```
 
@@ -155,7 +159,8 @@ burn's wgpu backend isn't enabled, so the GPU path is CUDA.
 
 **Training** (`src/engine/run.rs`, `src/engine/training.rs`)
 
-- The policy learns each search's visit distribution and the value each game's result, both by cross-entropy, with AdamW and gradient clipping.
+- The policy learns each search's visit distribution, and the value each game's result blended with what the network expected later in the game (TD(λ)), both by cross-entropy, with AdamW and gradient clipping.
+- The bare results would be learned by heart: all of a game's positions share one.
 - Games still going when a generation ends are finished by the next generation's network.
 - Checkpoints are stored at full precision, so a run continues on any backend, and every file is written so that the process can be stopped at any point.
 

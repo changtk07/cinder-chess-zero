@@ -39,6 +39,12 @@ pub(crate) struct Sample {
     pub(crate) result: i8,
 }
 
+impl Sample {
+    pub(crate) fn white_to_move(&self) -> bool {
+        self.fen.split(' ').nth(1) == Some("w")
+    }
+}
+
 pub(crate) struct SampleWriter {
     file: File,
 }

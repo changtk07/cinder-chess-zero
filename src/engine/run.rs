@@ -9,6 +9,9 @@
 //!   state, as references to measure progress against with `cinder match`.
 //! - `samples/NNNNN.bin`: the games generation NNNNN's network played, in the format described in
 //!   `samples.rs`. The file is complete once checkpoint NNNNN + 1 exists, and never changes after.
+//! - `values/NNNNN.bin`: what generation NNNNN's network expected of each of those samples' games
+//!   before it trained on them, as little-endian f32 win, draw and loss probabilities for the side
+//!   to move, in the samples' order. The value's targets blend them in.
 //! - `history.csv`: a line per generation trained: its games' results, its training losses, and
 //!   how the network it trained did against it.
 //!
@@ -31,7 +34,10 @@ use crate::{
         self_play::{
             play_match, progress_line, MatchScore, SelfPlay, SelfPlayConfig, SelfPlayStats,
         },
-        training::{load_model, remove_optimizer_state, Losses, Trainer},
+        training::{
+            certain, load_model, predict_results, remove_optimizer_state, value_targets, Losses,
+            Trainer, WinDrawLoss,
+        },
     },
 };
 use burn::{
@@ -87,9 +93,15 @@ pub(crate) struct RunConfig {
     /// Positions per optimizer step
     #[config(default = 256)]
     pub(crate) batch_size: usize,
-    /// Training draws from the games of this many latest generations
+    /// Training draws from the games of this many latest generations. 16 made a stronger network
+    /// than 4 late in the long run (`docs/training.md`); early on, such old games are much weaker.
     #[config(default = 4)]
     pub(crate) window_generations: usize,
+    /// How much of the value's targets comes from the game's result rather than from what the
+    /// network expected at the game's later samples (see `value_targets`). 1 uses only the result,
+    /// which the value learned by heart; 0.85 made a much stronger network (`docs/training.md`).
+    #[config(default = 0.85)]
+    pub(crate) value_lambda: f32,
     #[config(default = 3e-4)]
     pub(crate) learning_rate: f64,
     /// The learning rate rises linearly from zero over the run's first steps
@@ -185,12 +197,22 @@ impl Run {
 
     /// The generation of the latest checkpoint, whose network plays next.
     pub(crate) fn latest_generation(&self) -> io::Result<usize> {
-        let mut names = vec![];
-        for entry in fs::read_dir(self.dir.join("checkpoints"))? {
-            names.push(entry?.file_name().to_string_lossy().into_owned());
-        }
-        latest_checkpoint(names.iter().map(String::as_str))
+        latest_checkpoint(self.checkpoint_names()?.iter().map(String::as_str))
             .ok_or_else(|| io::Error::other("the run has no checkpoints"))
+    }
+
+    // The latest generation up to `generation` whose network is still kept. It hasn't trained on
+    // `generation`'s games.
+    fn kept_generation_up_to(&self, generation: usize) -> io::Result<Option<usize>> {
+        let names = self.checkpoint_names()?;
+        let kept = names.iter().filter_map(|name| name.parse().ok());
+        Ok(kept.filter(|&kept: &usize| kept <= generation).max())
+    }
+
+    fn checkpoint_names(&self) -> io::Result<Vec<String>> {
+        fs::read_dir(self.dir.join("checkpoints"))?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect()
     }
 
     /// Loads generation `generation`'s network, if its checkpoint is still kept.
@@ -216,6 +238,10 @@ impl Run {
 
     fn samples_path(&self, generation: usize) -> PathBuf {
         self.dir.join("samples").join(samples_file_name(generation))
+    }
+
+    fn values_path(&self, generation: usize) -> PathBuf {
+        self.dir.join("values").join(format!("{generation:05}.bin"))
     }
 
     // Writes the checkpoint under a temporary name and renames it, so a checkpoint either exists
@@ -417,6 +443,61 @@ impl GameCounts {
     }
 }
 
+// What a network that hadn't trained on `generation`'s games expects of each of their samples: the
+// network that played them, or if it's gone and didn't leave its predictions, as in a run from
+// before they were kept, the latest one before it. `None` if the run keeps none that early.
+fn predictions<B: Backend>(
+    run: &Run,
+    generation: usize,
+    samples: &[&Sample],
+    device: &B::Device,
+) -> io::Result<Option<Vec<WinDrawLoss>>> {
+    let path = run.values_path(generation);
+    let Some(predictor) = run.kept_generation_up_to(generation)? else {
+        return read_predictions(&path, samples.len());
+    };
+    // While the network is there it predicts afresh, as the generation may have gained games
+    if predictor < generation {
+        if let Some(predictions) = read_predictions(&path, samples.len())? {
+            return Ok(Some(predictions));
+        }
+        println!(
+            "Predicting generation {generation}'s results with generation {predictor}'s network"
+        );
+    }
+
+    let model = run.load_network::<B>(predictor, device)?;
+    let predictions = predict_results(&model, samples, device);
+    let bytes: Vec<u8> = predictions
+        .as_flattened()
+        .iter()
+        .flat_map(|p| p.to_le_bytes())
+        .collect();
+    fs::create_dir_all(run.dir.join("values"))?;
+    fs::write(path, bytes)?;
+    Ok(Some(predictions))
+}
+
+// The predictions saved for a generation's samples, or `None` if there are none, or not one for
+// each, as when the process was stopped while writing them
+fn read_predictions(path: &Path, n_samples: usize) -> io::Result<Option<Vec<WinDrawLoss>>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if bytes.len() != n_samples * size_of::<WinDrawLoss>() {
+        return Ok(None);
+    }
+    let numbers: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&number| f32::from_le_bytes(number))
+        .collect();
+    Ok(Some(numbers.as_chunks::<3>().0.to_vec()))
+}
+
 // Trains `generation`'s network on the window's games, saving the result as the next generation
 fn train_generation<T: AutodiffBackend>(
     run: &Run,
@@ -425,6 +506,7 @@ fn train_generation<T: AutodiffBackend>(
 ) -> io::Result<GenerationSummary> {
     let config = &run.config;
     let mut samples = vec![];
+    let mut targets = vec![];
     let mut games = GameCounts::default();
     let window = (generation + 1).saturating_sub(config.window_generations)..=generation;
     for window_generation in window.clone() {
@@ -432,10 +514,35 @@ fn train_generation<T: AutodiffBackend>(
         if !path.exists() {
             continue;
         }
-        for game in read_samples(&path)?.games {
+        let recorded = read_samples(&path)?.games;
+        let recorded_samples: Vec<&Sample> = recorded.iter().flat_map(|g| &g.samples).collect();
+        let predictions = if config.value_lambda < 1.0 {
+            predictions::<T::InnerBackend>(run, window_generation, &recorded_samples, device)?
+        } else {
+            None
+        };
+        if let Some(predictions) = predictions
+            .as_ref()
+            .filter(|_| window_generation == generation)
+        {
+            println!(
+                "Generation {generation}: value loss {:.3} on its own games before training on them",
+                result_loss(&recorded_samples, predictions)
+            );
+        }
+
+        let mut rest = predictions.as_deref();
+        for game in recorded {
             if window_generation == generation {
                 count_game(&mut games, &game);
             }
+            targets.extend(match &mut rest {
+                Some(rest) => {
+                    let predictions = rest.split_off(..game.samples.len()).expect("one a sample");
+                    value_targets(&game.samples, predictions, config.value_lambda)
+                }
+                None => game.samples.iter().map(|s| certain(s.result)).collect(),
+            });
             samples.extend(game.samples);
         }
     }
@@ -465,12 +572,14 @@ fn train_generation<T: AutodiffBackend>(
     let mut last_report = (start, 0);
 
     for step in 0..config.steps_per_generation {
-        let batch: Vec<&Sample> = (0..config.batch_size)
-            .map(|_| &samples[rng.random_range(0..samples.len())])
+        let drawn: Vec<usize> = (0..config.batch_size)
+            .map(|_| rng.random_range(0..samples.len()))
             .collect();
+        let batch: Vec<&Sample> = drawn.iter().map(|&i| &samples[i]).collect();
+        let batch_targets: Vec<WinDrawLoss> = drawn.iter().map(|&i| targets[i]).collect();
         let warmup = (first_step + step + 1) as f64 / config.warmup_steps.max(1) as f64;
         let learning_rate = config.learning_rate * warmup.min(1.0);
-        losses.push(trainer.step(&batch, learning_rate));
+        losses.push(trainer.step(&batch, &batch_targets, learning_rate));
 
         let (report_time, report_step) = last_report;
         if report_time.elapsed() >= PROGRESS_INTERVAL || step + 1 == config.steps_per_generation {
@@ -510,6 +619,15 @@ fn train_generation<T: AutodiffBackend>(
         result_entropy,
         eval: None,
     })
+}
+
+// The mean cross-entropy of `predictions` against the samples' results
+fn result_loss(samples: &[&Sample], predictions: &[WinDrawLoss]) -> f32 {
+    let losses = samples.iter().zip(predictions).map(|(sample, predicted)| {
+        let right = predicted[(1 - sample.result) as usize];
+        -right.max(f32::MIN_POSITIVE).ln()
+    });
+    losses.sum::<f32>() / samples.len().max(1) as f32
 }
 
 /// Sampling plies in evaluation games: enough for games to differ, few enough for both networks
@@ -767,6 +885,18 @@ mod tests {
             .collect();
         assert_eq!(reference, ["model.mpk"]);
         assert!(run.load_network::<NdArray>(0, &Default::default()).is_ok());
+        // Each generation's network left its predictions for the games it played
+        for generation in 0..3 {
+            let games = read_samples(&run.samples_path(generation)).unwrap().games;
+            let n_samples = games.iter().map(|game| game.samples.len()).sum();
+            let path = run.values_path(generation);
+            let predictions = read_predictions(&path, n_samples).unwrap().unwrap();
+            assert!(predictions
+                .iter()
+                .all(|p| (p.iter().sum::<f32>() - 1.0).abs() < 1e-5));
+            // and a file without one for each sample isn't used
+            assert!(read_predictions(&path, n_samples + 1).unwrap().is_none());
+        }
         assert_generation(&dir.join("samples/00001.bin"), 1);
         assert_generation(&dir.join("samples/00002.bin"), 2);
         let history = fs::read_to_string(dir.join(HISTORY_FILE)).unwrap();
@@ -829,6 +959,44 @@ mod tests {
     }
 
     #[test]
+    fn predictions_come_from_a_network_that_has_not_trained_on_the_games() {
+        let dir = temp_dir("predictions");
+        let run = Run::create::<T>(&dir, tiny_config(), &Default::default()).unwrap();
+        train_generations(&run, 3);
+        assert_eq!(checkpoints(&dir), ["00000", "00002", "00003"]);
+        let games = read_samples(&run.samples_path(1)).unwrap().games;
+        let samples: Vec<&Sample> = games.iter().flat_map(|game| &game.samples).collect();
+        let predict = || predictions::<NdArray>(&run, 1, &samples, &Default::default()).unwrap();
+        let with_network = |generation| {
+            let model = run.load_network::<NdArray>(generation, &Default::default());
+            predict_results(&model.unwrap(), &samples, &Default::default())
+        };
+
+        // Generation 1's network is gone, but left its predictions
+        let saved = predict().unwrap();
+        assert_ne!(saved, with_network(0));
+        // Without them, generation 0's network stands in, since 2 and 3 trained on these games
+        fs::remove_file(run.values_path(1)).unwrap();
+        assert_eq!(predict().unwrap(), with_network(0));
+        assert!(run.values_path(1).exists());
+        // and with no network from before them there's nothing to blend in
+        fs::remove_file(run.values_path(1)).unwrap();
+        fs::remove_dir_all(run.checkpoint_dir(0)).unwrap();
+        assert!(predict().is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn training_on_bare_results_needs_no_predictions() {
+        let dir = temp_dir("results");
+        let config = tiny_config().with_value_lambda(1.0);
+        let run = Run::create::<T>(&dir, config, &Default::default()).unwrap();
+        train_generations(&run, 1);
+        assert!(!dir.join("values").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn games_are_counted_from_their_records_not_their_samples() {
         let mut counts = GameCounts::default();
         // With searches in full only by chance, a game may have no samples, or start with black's
@@ -874,6 +1042,7 @@ mod tests {
         // As if written before these settings existed
         saved.as_object_mut().unwrap().remove("eval_sims");
         saved.as_object_mut().unwrap().remove("pruned_visits");
+        saved.as_object_mut().unwrap().remove("value_lambda");
         saved["search"] = serde_json::json!({ "fpu_reduction": null, "boredom": 0.5 });
         saved["model"]
             .as_object_mut()
@@ -888,6 +1057,7 @@ mod tests {
         );
         assert_eq!(config.eval_games, 5);
         assert_eq!(config.pruned_visits, 1);
+        assert_eq!(config.value_lambda, 0.85);
         assert_eq!(config.model.n_blocks, 1);
         assert_eq!(config.search.fpu_reduction, None);
         assert_eq!(config.search.boredom, 0.5);

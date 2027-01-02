@@ -1,5 +1,6 @@
 //! Training the network on self-play samples: the policy towards each search's visit
-//! distribution, and the value towards each game's result.
+//! distribution, and the value towards each game's result, blended with what the network expected
+//! later in the game.
 
 use crate::{
     chess::{moves::Move, State},
@@ -15,7 +16,7 @@ use burn::{
     optim::{adaptor::OptimizerAdaptor, AdamW, AdamWConfig, GradientsParams, Optimizer},
     record::{FullPrecisionSettings, NamedMpkFileRecorder, Recorder, RecorderError},
     tensor::{
-        activation::log_softmax,
+        activation::{log_softmax, softmax},
         backend::{AutodiffBackend, Backend},
         Tensor, TensorData,
     },
@@ -25,6 +26,12 @@ use std::{fs, io, path::Path};
 /// Gradients are scaled down to at most this norm, so one unusual batch can't wreck the weights
 const MAX_GRADIENT_NORM: f32 = 1.0;
 
+/// Positions per batch when predicting results
+const PREDICTION_BATCH: usize = 1024;
+
+/// Win, draw and loss probabilities for a position's side to move.
+pub(crate) type WinDrawLoss = [f32; 3];
+
 /// Average losses over one or more batches.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Losses {
@@ -32,7 +39,7 @@ pub(crate) struct Losses {
     pub(crate) policy: f32,
     /// The visit distributions' own entropy, the least the policy loss can be
     pub(crate) target_entropy: f32,
-    /// Cross-entropy of the win, draw and loss probabilities against the results
+    /// Cross-entropy of the win, draw and loss probabilities against the value targets
     pub(crate) value: f32,
 }
 
@@ -66,10 +73,19 @@ impl<B: AutodiffBackend> Trainer<B> {
         }
     }
 
-    /// Takes one optimizer step on `batch`, returning its losses from before the step.
-    pub(crate) fn step(&mut self, batch: &[&Sample], learning_rate: f64) -> Losses {
-        let (input, policy_target, value_target, target_entropy) =
-            encode_batch::<B>(batch, &self.device);
+    /// Takes one optimizer step on `batch`, whose values learn `value_targets`, returning its losses
+    /// from before the step.
+    pub(crate) fn step(
+        &mut self,
+        batch: &[&Sample],
+        value_targets: &[WinDrawLoss],
+        learning_rate: f64,
+    ) -> Losses {
+        let (input, policy_target, target_entropy) = encode_batch::<B>(batch, &self.device);
+        let value_target = Tensor::<B, 2>::from_data(
+            TensorData::new(value_targets.as_flattened().to_vec(), [batch.len(), 3]),
+            &self.device,
+        );
         let (logits, value) = self.model.forward(input);
 
         // The padding's logits are -1e9 and its targets 0, so it adds nothing to either
@@ -127,6 +143,64 @@ impl<B: AutodiffBackend> Trainer<B> {
     }
 }
 
+/// A game's result, 1, 0 or -1 for the side to move, as a certain win, draw or loss.
+pub(crate) fn certain(result: i8) -> WinDrawLoss {
+    [1, 0, -1].map(|outcome| (result == outcome) as u8 as f32)
+}
+
+/// What `model` expects each sample's game to end in.
+pub(crate) fn predict_results<B: Backend>(
+    model: &TransformerModel<B>,
+    samples: &[&Sample],
+    device: &B::Device,
+) -> Vec<WinDrawLoss> {
+    let mut predictions = Vec::with_capacity(samples.len());
+    for batch in samples.chunks(PREDICTION_BATCH) {
+        let states: Vec<State> = batch.iter().map(|s| State::from_fen(&s.fen)).collect();
+        let states: Vec<&State> = states.iter().collect();
+        // The value doesn't depend on the moves asked about, so one each is enough
+        let moves: Vec<[Move; 1]> = batch.iter().map(|s| [s.visits[0].0]).collect();
+        let (_, value) = model.forward(NetworkInput::new(&states, &moves, device));
+        let value = softmax(value, 1).into_data().convert::<f32>();
+        predictions.extend_from_slice(value.to_vec::<f32>().unwrap().as_chunks::<3>().0);
+    }
+    predictions
+}
+
+/// What the value learns for each of a game's samples: a blend of the game's result and the
+/// `predictions` for its later samples, TD(lambda). The last sample's target is the result, and
+/// each earlier one's is `lambda` of the next sample's target and the rest of its prediction.
+///
+/// All of a game's positions share one result, and a network trained on the bare results learns
+/// them by heart instead of judging the positions. With `lambda` 1 the targets are the results.
+pub(crate) fn value_targets(
+    samples: &[Sample],
+    predictions: &[WinDrawLoss],
+    lambda: f32,
+) -> Vec<WinDrawLoss> {
+    // Between the side to move's view and white's, which all of a game's positions can share
+    let switch_view = |sample: &Sample, [win, draw, loss]: WinDrawLoss| {
+        if sample.white_to_move() {
+            [win, draw, loss]
+        } else {
+            [loss, draw, win]
+        }
+    };
+    let mut targets = vec![[0.0; 3]; samples.len()];
+    let mut for_white = [0.0; 3];
+    for (i, sample) in samples.iter().enumerate().rev() {
+        for_white = match samples.get(i + 1) {
+            None => switch_view(sample, certain(sample.result)),
+            Some(next) => {
+                let predicted = switch_view(next, predictions[i + 1]);
+                [0, 1, 2].map(|k| (1.0 - lambda) * predicted[k] + lambda * for_white[k])
+            }
+        };
+        targets[i] = switch_view(sample, for_white);
+    }
+    targets
+}
+
 const MODEL_FILE: &str = "model";
 const OPTIMIZER_FILE: &str = "optimizer";
 
@@ -164,12 +238,11 @@ fn optimizer_config(weight_decay: f32) -> AdamWConfig {
 }
 
 // The network input for a batch, the visit distribution over each position's moves (padded with
-// zeros like the moves), each game's result for the side to move as a one-hot win, draw or loss,
-// and the distributions' mean entropy
+// zeros like the moves), and the distributions' mean entropy
 fn encode_batch<B: Backend>(
     batch: &[&Sample],
     device: &B::Device,
-) -> (NetworkInput<B>, Tensor<B, 2>, Tensor<B, 2>, f32) {
+) -> (NetworkInput<B>, Tensor<B, 2>, f32) {
     let states: Vec<State> = batch
         .iter()
         .map(|sample| State::from_fen(&sample.fen))
@@ -193,15 +266,10 @@ fn encode_batch<B: Backend>(
             }
         }
     }
-    let values: Vec<f32> = batch
-        .iter()
-        .flat_map(|sample| [1, 0, -1].map(|result| (sample.result == result) as u8 as f32))
-        .collect();
 
     (
         input,
         Tensor::from_data(TensorData::new(policy, [batch.len(), width]), device),
-        Tensor::from_data(TensorData::new(values, [batch.len(), 3]), device),
         entropy / batch.len() as f32,
     )
 }
@@ -240,18 +308,18 @@ mod tests {
             .collect()
     }
 
-    fn floats(tensor: Tensor<NdArray, 2>) -> Vec<f32> {
-        tensor.into_data().to_vec().unwrap()
+    fn results(samples: &[Sample]) -> Vec<WinDrawLoss> {
+        samples.iter().map(|s| certain(s.result)).collect()
     }
 
     #[test]
-    fn targets_follow_the_visits_and_results() {
+    fn policy_targets_follow_the_visits() {
         let samples = samples();
         let batch: Vec<&Sample> = samples.iter().collect();
-        let (input, policy, value, _) = encode_batch::<NdArray>(&batch, &Default::default());
+        let (input, policy, _) = encode_batch::<NdArray>(&batch, &Default::default());
 
         let width = input.move_indices.dims()[1];
-        let policy = floats(policy);
+        let policy: Vec<f32> = policy.into_data().to_vec().unwrap();
         for (row, sample) in policy.chunks_exact(width).zip(&samples) {
             let total: f32 = sample.visits.iter().map(|&(_, n)| n as f32).sum();
             for (i, &(_, n_visits)) in sample.visits.iter().enumerate() {
@@ -260,11 +328,69 @@ mod tests {
             assert!(row[sample.visits.len()..].iter().all(|&p| p == 0.0));
             assert!((row.iter().sum::<f32>() - 1.0).abs() < 1e-5);
         }
-        // Results 1, -1, 0 and 1, as win, draw and loss
-        assert_eq!(
-            floats(value),
-            [1., 0., 0., 0., 0., 1., 0., 1., 0., 1., 0., 0.]
-        );
+    }
+
+    #[test]
+    fn value_targets_blend_the_result_with_later_predictions() {
+        // A game white wins, with its samples' sides to move: white, black, black, white
+        let sample = |side: &str, result: i8| Sample {
+            fen: format!("4k3/8/8/8/8/8/8/4K2R {side} - - 0 1"),
+            visits: vec![],
+            result,
+        };
+        let game = [
+            sample("w", 1),
+            sample("b", -1),
+            sample("b", -1),
+            sample("w", 1),
+        ];
+        let predictions = [
+            [0.9, 0.1, 0.0],
+            [0.5, 0.25, 0.25],
+            [0.0, 0.5, 0.5],
+            [0.25, 0.5, 0.25],
+        ];
+
+        // Backwards from the end, in white's view: the result, then each time half the prediction
+        // for the next sample and half its target
+        let expected = [
+            // [0.25, 0.25, 0.5] with [0.5625, 0.375, 0.0625]
+            [0.40625, 0.3125, 0.28125],
+            // [0.5, 0.5, 0] with [0.625, 0.25, 0.125], from black's side
+            [0.0625, 0.375, 0.5625],
+            // [0.25, 0.5, 0.25] with [1, 0, 0], from black's side
+            [0.125, 0.25, 0.625],
+            [1.0, 0.0, 0.0],
+        ];
+        assert_eq!(value_targets(&game, &predictions, 0.5), expected);
+
+        assert_eq!(value_targets(&game, &predictions, 1.0), results(&game));
+        assert_eq!(results(&game)[..2], [[1., 0., 0.], [0., 0., 1.]]);
+        assert!(value_targets(&[], &[], 0.5).is_empty());
+    }
+
+    #[test]
+    fn predicted_results_agree_with_evaluations() {
+        let device = Default::default();
+        let model = tiny_model_config().init::<NdArray>(&device);
+        // More than one batch, to check they stay in order
+        let samples = samples();
+        let samples: Vec<&Sample> = samples
+            .iter()
+            .cycle()
+            .take(PREDICTION_BATCH + samples.len() - 1)
+            .collect();
+        let predictions = predict_results(&model, &samples, &device);
+
+        assert_eq!(predictions.len(), samples.len());
+        for i in [0, 1, 2, 3, PREDICTION_BATCH, PREDICTION_BATCH + 2] {
+            let state = State::from_fen(&samples[i].fen);
+            let moves = state.generate_moves();
+            let evaluation = model.evaluate(&[&state], &[&moves[..]], &device).remove(0);
+            let [win, draw, loss] = predictions[i];
+            assert!((win - loss - evaluation.value).abs() < 1e-5);
+            assert!((win + draw + loss - 1.0).abs() < 1e-5);
+        }
     }
 
     #[test]
@@ -274,8 +400,13 @@ mod tests {
         let samples = samples();
         let batch: Vec<&Sample> = samples.iter().collect();
 
-        let first = trainer.step(&batch, 1e-3);
-        let last = (0..100).map(|_| trainer.step(&batch, 1e-3)).last().unwrap();
+        let values = results(&samples);
+
+        let first = trainer.step(&batch, &values, 1e-3);
+        let last = (0..100)
+            .map(|_| trainer.step(&batch, &values, 1e-3))
+            .last()
+            .unwrap();
 
         // The policy loss can't fall below the targets' entropy, so compare what's above it
         let excess = |losses: Losses| losses.policy - losses.target_entropy;
@@ -288,13 +419,14 @@ mod tests {
         let device = Default::default();
         let config = tiny_model_config();
         let samples = samples();
+        let values = results(&samples);
         let (first_half, second_half) = samples.split_at(2);
         let first_half: Vec<&Sample> = first_half.iter().collect();
         let second_half: Vec<&Sample> = second_half.iter().collect();
 
         let mut trainer = Trainer::<B>::new(config.init(&device), 1e-2, &device);
         for _ in 0..3 {
-            trainer.step(&first_half, 1e-3);
+            trainer.step(&first_half, &values[..2], 1e-3);
         }
         let dir = std::env::temp_dir().join(format!("cinder-{}-trainer", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -304,8 +436,8 @@ mod tests {
 
         // Adam's next step depends on its moment estimates, so this only matches if the
         // optimizer state came back too
-        let continued = trainer.step(&second_half, 1e-3);
-        let resumed = loaded.step(&second_half, 1e-3);
+        let continued = trainer.step(&second_half, &values[2..], 1e-3);
+        let resumed = loaded.step(&second_half, &values[2..], 1e-3);
         assert_eq!(continued, resumed);
         let after = |trainer: &Trainer<B>| {
             let state = State::new();
